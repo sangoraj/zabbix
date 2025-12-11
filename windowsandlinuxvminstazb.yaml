@@ -1,0 +1,250 @@
+trigger: none
+
+# update these defaults or override in pipeline run
+variables:
+  AZURE_SERVICE_CONNECTION: "MY-AZURE-SERVICE-CONNECTION"  # Azure DevOps service connection name (ARM)
+  RESOURCE_GROUP: "MyRG"
+  LINUX_VM_NAME: "linuxvm01"
+  WIN_VM_NAME: "winvm01"
+
+  # Zabbix connection - set ZABBIX_PASS as a secret in pipeline variables (do NOT store plain text here)
+  ZABBIX_URL: "https://your.zabbix.server"    # no trailing slash
+  ZABBIX_USER: "api_user"
+  ZABBIX_PASS: ""                             # mark this variable secret in pipeline UI
+  ZABBIX_GROUP_NAME: "Linux servers"          # group name to assign host to (change as needed)
+  ZABBIX_TEMPLATE_NAME: "Template OS Linux"   # template name for Linux (change to your template name)
+  ZABBIX_TEMPLATE_WIN_NAME: "Template OS Windows" # template name for Windows
+
+  # Web scenario (optional) - leave WEB_URL blank to skip web scenario creation
+  WEB_URL: ""                                 # e.g. https://myapp.azurewebsites.net
+  WEB_SCENARIO_NAME: "Web App Health Check"
+
+stages:
+
+# ---------------------------
+# Install Zabbix agent on Linux VM
+# ---------------------------
+- stage: Install_On_Linux
+  displayName: 'Install Zabbix Agent on Linux VM'
+  jobs:
+  - job: LinuxInstall
+    displayName: 'Install on Linux'
+    pool:
+      vmImage: ubuntu-latest
+    steps:
+    - task: AzureCLI@2
+      displayName: 'Run install script on Linux VM'
+      inputs:
+        azureSubscription: $(AZURE_SERVICE_CONNECTION)
+        scriptType: bash
+        scriptLocation: inlineScript
+        inlineScript: |
+          set -euo pipefail
+          echo "Installing Zabbix Agent2 on $(LINUX_VM_NAME)..."
+
+          az vm run-command invoke \
+            --resource-group "$(RESOURCE_GROUP)" \
+            --name "$(LINUX_VM_NAME)" \
+            --command-id RunShellScript \
+            --scripts @- <<'EOF'
+          #!/bin/bash
+          set -e
+          # Example for Debian/Ubuntu. If VM is different, update commands.
+          if command -v apt >/dev/null 2>&1; then
+            wget -q https://repo.zabbix.com/zabbix/7.0/ubuntu/pool/main/z/zabbix-release/zabbix-release_7.0-1+ubuntu24.04_all.deb -O /tmp/zabbix-release.deb || true
+            sudo dpkg -i /tmp/zabbix-release.deb || true
+            sudo apt-get update -y
+            sudo apt-get install -y zabbix-agent2 jq || sudo apt-get install -y zabbix-agent2
+            sudo sed -i "s/^Server=.*/Server=$(ZABBIX_SERVER_IP)/" /etc/zabbix/zabbix_agent2.conf || true
+            sudo systemctl enable zabbix-agent2
+            sudo systemctl restart zabbix-agent2 || true
+            echo "zabbix-agent2 installation finished"
+          else
+            echo "Non-debian OS: please adjust the install commands in the pipeline."
+            exit 1
+          fi
+EOF
+
+# ---------------------------
+# Install Zabbix agent on Windows VM
+# ---------------------------
+- stage: Install_On_Windows
+  displayName: 'Install Zabbix Agent on Windows VM'
+  dependsOn: Install_On_Linux
+  jobs:
+  - job: WindowsInstall
+    displayName: 'Install on Windows'
+    pool:
+      vmImage: windows-latest
+    steps:
+    - task: AzurePowerShell@5
+      displayName: 'Run install script on Windows VM'
+      inputs:
+        azureSubscription: $(AZURE_SERVICE_CONNECTION)
+        ScriptType: InlineScript
+        Inline: |
+          $ErrorActionPreference = 'Stop'
+          $rg = "$(RESOURCE_GROUP)"
+          $vm = "$(WIN_VM_NAME)"
+          Write-Host "Preparing PowerShell script to run on $vm"
+
+          $script = @'
+          # PowerShell script executed on target Windows VM via az vm run-command
+          try {
+            # Install Chocolatey if not present (silent)
+            if (-not (Get-Command choco -ErrorAction SilentlyContinue)) {
+              Set-ExecutionPolicy Bypass -Scope Process -Force
+              [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072
+              iex ((New-Object System.Net.WebClient).DownloadString('https://chocolatey.org/install.ps1'))
+            }
+            choco install zabbix-agent -y --no-progress
+            $confPath = 'C:\Program Files\Zabbix Agent\zabbix_agentd.conf'
+            if (-not (Test-Path $confPath)) {
+              $confPath = 'C:\ProgramData\Zabbix\zabbix_agentd.conf'
+            }
+            if (Test-Path $confPath) {
+              (Get-Content $confPath) -replace 'Server=127.0.0.1', 'Server=$(ZABBIX_SERVER_IP)' | Set-Content $confPath
+            }
+            Restart-Service -Name 'Zabbix Agent' -ErrorAction SilentlyContinue
+            Write-Output "Zabbix agent installed/updated."
+          } catch {
+            Write-Error $_.Exception.Message
+            exit 1
+          }
+'@
+
+          az vm run-command invoke --command-id RunPowerShellScript --resource-group $rg --name $vm --scripts $script
+
+# ---------------------------
+# Register hosts in Zabbix (Linux + Windows) and optional web scenario
+# ---------------------------
+- stage: Register_In_Zabbix
+  displayName: 'Register hosts in Zabbix and create web scenario (optional)'
+  dependsOn:
+    - Install_On_Linux
+    - Install_On_Windows
+  jobs:
+  - job: RegisterHosts
+    displayName: 'Register VMs in Zabbix'
+    pool:
+      vmImage: ubuntu-latest
+    steps:
+    - script: |
+        set -euo pipefail
+        echo "Ensure jq and curl exist"
+        sudo apt-get update -y
+        sudo apt-get install -y jq curl >/dev/null
+
+        ZABBIX_URL="$(ZABBIX_URL)"
+        ZABBIX_USER="$(ZABBIX_USER)"
+        ZABBIX_PASS="$(ZABBIX_PASS)"
+        GROUP_NAME="$(ZABBIX_GROUP_NAME)"
+        TEMPLATE_NAME="$(ZABBIX_TEMPLATE_NAME)"
+        TEMPLATE_WIN_NAME="$(ZABBIX_TEMPLATE_WIN_NAME)"
+        LINUX_HOST="$(LINUX_VM_NAME)"
+        WIN_HOST="$(WIN_VM_NAME)"
+        WEB_URL="$(WEB_URL)"
+        WEB_SCENARIO_NAME="$(WEB_SCENARIO_NAME)"
+
+        echo "Logging into Zabbix API..."
+        AUTH=$(curl -s -X POST -H 'Content-Type: application/json' \
+          -d "{\"jsonrpc\":\"2.0\",\"method\":\"user.login\",\"params\":{\"user\":\"${ZABBIX_USER}\",\"password\":\"${ZABBIX_PASS}\"},\"id\":1}" \
+          "${ZABBIX_URL}/api_jsonrpc.php" | jq -r '.result')
+
+        if [ "$AUTH" = "null" ] || [ -z "$AUTH" ]; then
+          echo "Failed to get Zabbix auth token. Response:"
+          curl -s -X POST -H 'Content-Type: application/json' \
+            -d "{\"jsonrpc\":\"2.0\",\"method\":\"user.login\",\"params\":{\"user\":\"${ZABBIX_USER}\",\"password\":\"${ZABBIX_PASS}\"},\"id\":1}" \
+            "${ZABBIX_URL}/api_jsonrpc.php"
+          exit 1
+        fi
+        echo "Got token."
+
+        # Get (or create) host group
+        GROUPID=$(curl -s -H 'Content-Type: application/json' \
+          -d "{\"jsonrpc\":\"2.0\",\"method\":\"hostgroup.get\",\"params\":{\"filter\":{\"name\":[\"${GROUP_NAME}\"]}},\"auth\":\"${AUTH}\",\"id\":1}" \
+          "${ZABBIX_URL}/api_jsonrpc.php" | jq -r '.result[0].groupid // empty')
+
+        if [ -z "$GROUPID" ]; then
+          echo "Group not found, creating group '${GROUP_NAME}'..."
+          GROUPID=$(curl -s -H 'Content-Type: application/json' \
+            -d "{\"jsonrpc\":\"2.0\",\"method\":\"hostgroup.create\",\"params\":{\"name\":\"${GROUP_NAME}\"},\"auth\":\"${AUTH}\",\"id\":1}" \
+            "${ZABBIX_URL}/api_jsonrpc.php" | jq -r '.result.groupids[0]')
+        fi
+        echo "Group ID: $GROUPID"
+
+        # Find template IDs by name
+        TEMPLATEID=$(curl -s -H 'Content-Type: application/json' \
+          -d "{\"jsonrpc\":\"2.0\",\"method\":\"template.get\",\"params\":{\"output\":[\"templateid\",\"name\"],\"filter\":{\"name\":[\"${TEMPLATE_NAME}\"]}},\"auth\":\"${AUTH}\",\"id\":1}" \
+          "${ZABBIX_URL}/api_jsonrpc.php" | jq -r '.result[0].templateid // empty')
+
+        TEMPLATEID_WIN=$(curl -s -H 'Content-Type: application/json' \
+          -d "{\"jsonrpc\":\"2.0\",\"method\":\"template.get\",\"params\":{\"output\":[\"templateid\",\"name\"],\"filter\":{\"name\":[\"${TEMPLATE_WIN_NAME}\"]}},\"auth\":\"${AUTH}\",\"id\":1}" \
+          "${ZABBIX_URL}/api_jsonrpc.php" | jq -r '.result[0].templateid // empty')
+
+        if [ -z "$TEMPLATEID" ]; then
+          echo "Warning: Linux template '${TEMPLATE_NAME}' not found. Please confirm the template name in Zabbix or set TEMPLATE_NAME variable."
+        else
+          echo "Linux template ID: $TEMPLATEID"
+        fi
+        if [ -z "$TEMPLATEID_WIN" ]; then
+          echo "Warning: Windows template '${TEMPLATE_WIN_NAME}' not found. Please confirm the template name in Zabbix or set TEMPLATE_WIN_NAME variable."
+        else
+          echo "Windows template ID: $TEMPLATEID_WIN"
+        fi
+
+        # Helper function to create host (idempotent: skips if host exists)
+        create_host() {
+          local HOSTNAME="$1"
+          local IP_ADDR="$2"
+          local TEMPLATEID="$3"
+
+          # check if host exists
+          existing=$(curl -s -H 'Content-Type: application/json' \
+            -d "{\"jsonrpc\":\"2.0\",\"method\":\"host.get\",\"params\":{\"filter\":{\"host\":[\"${HOSTNAME}\"]}},\"auth\":\"${AUTH}\",\"id\":1}" \
+            "${ZABBIX_URL}/api_jsonrpc.php" | jq -r '.result[0].hostid // empty')
+
+          if [ -n "$existing" ]; then
+            echo "Host ${HOSTNAME} already exists with id ${existing}"
+            return
+          fi
+
+          echo "Creating host ${HOSTNAME}..."
+          iface='{"type":1,"main":1,"useip":1,"ip":"'${IP_ADDR}'","dns":"","port":"10050"}'
+          payload="{\"jsonrpc\":\"2.0\",\"method\":\"host.create\",\"params\":{\"host\":\"${HOSTNAME}\",\"interfaces\":[${iface}],\"groups\":[{\"groupid\":\"${GROUPID}\"}],"
+
+          if [ -n "$TEMPLATEID" ]; then
+            payload="${payload}\"templates\":[{\"templateid\":\"${TEMPLATEID}\"}]"
+          fi
+          payload="${payload}},\"auth\":\"${AUTH}\",\"id\":1}"
+
+          curl -s -H 'Content-Type: application/json' -d "${payload}" "${ZABBIX_URL}/api_jsonrpc.php" | jq -r .
+        }
+
+        # Use Zabbix server IP for interface placeholder; update if you want agent IP
+        ZABBIX_SERVER_IP="${ZABBIX_SERVER_IP:-127.0.0.1}"
+
+        create_host "${LINUX_HOST}" "${ZABBIX_SERVER_IP}" "${TEMPLATEID}"
+        create_host "${WIN_HOST}" "${ZABBIX_SERVER_IP}" "${TEMPLATEID_WIN}"
+
+        # Optional: create a web scenario if WEB_URL is provided
+        if [ -n "${WEB_URL}" ] && [ "${WEB_URL}" != "''" ]; then
+          # Need hostid of whichever host you want to attach the web scenario to. We'll attach to Linux host if present.
+          HOSTID=$(curl -s -H 'Content-Type: application/json' \
+            -d "{\"jsonrpc\":\"2.0\",\"method\":\"host.get\",\"params\":{\"filter\":{\"host\":[\"${LINUX_HOST}\"]}},\"auth\":\"${AUTH}\",\"id\":1}" \
+            "${ZABBIX_URL}/api_jsonrpc.php" | jq -r '.result[0].hostid // empty')
+
+          if [ -z "$HOSTID" ]; then
+            echo "Cannot find hostid for ${LINUX_HOST}, skipping web scenario creation."
+          else
+            echo "Creating web scenario ${WEB_SCENARIO_NAME} for ${WEB_URL} on hostid ${HOSTID}"
+            curl -s -H 'Content-Type: application/json' \
+              -d "{\"jsonrpc\":\"2.0\",\"method\":\"httptest.create\",\"params\":{\"name\":\"${WEB_SCENARIO_NAME}\",\"hostid\":\"${HOSTID}\",\"steps\":[{\"name\":\"check\",\"url\":\"${WEB_URL}\",\"status_codes\":\"200\",\"no\":1}]},\"auth\":\"${AUTH}\",\"id\":1}" \
+              "${ZABBIX_URL}/api_jsonrpc.php" | jq -r .
+          fi
+        else
+          echo "WEB_URL empty. Skipping web scenario creation."
+        fi
+
+        echo "Zabbix registration finished."
+      displayName: 'Register hosts + optional web scenario'
